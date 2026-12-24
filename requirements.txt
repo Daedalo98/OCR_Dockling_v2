@@ -1,0 +1,8 @@
+transformers
+torch 
+torchvision 
+pillow 
+docling-core
+streamlit
+pypdf
+pymupdf
