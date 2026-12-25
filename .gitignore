@@ -1,4 +1,28 @@
-./.venv
-./parsed_documents
-./extracted_pages
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
 
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Environment and secrets
+.env
+.streamlit/secrets.toml
+
+# Editor / OS files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Generated outputs
+extracted_pages/*
+parsed_documents/*
+
+# Keep the output directories in Git
+!extracted_pages/.gitkeep
+!parsed_documents/.gitkeep

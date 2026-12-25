@@ -8,7 +8,7 @@ from PIL import Image, ImageDraw, ImageFont
 import time
 import json
 import io   
-import os
+
 import re
 import gc
 import shutil
@@ -21,6 +21,9 @@ import zipfile
 import pandas as pd
 import streamlit as st
 ss = st.session_state # alias for convenience
+
+import os
+os.environ.setdefault("TRITON_DEFAULT_FP_FUSION", "1")
 
 import torch
 from transformers import AutoModelForImageTextToText, AutoProcessor, BitsAndBytesConfig
@@ -887,6 +890,37 @@ def load_saved_edits_from_upload(uploaded_file) -> tuple[dict[str, dict], list[s
 
     return restored, warnings
 
+
+def _unload_docling_model() -> None:
+    """Release any previously loaded Docling model/processor from session_state and VRAM."""
+    for key in ("model", "processor", "model_id"):
+        if key in ss:
+            obj = ss.pop(key)
+            del obj
+
+    ss.already_loaded = False
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+        torch.cuda.ipc_collect()
+
+
+def _load_docling_model(model_id: str = "ibm-granite/granite-docling-v2-2b") -> None:
+    """Unload any prior model, load fresh weights, and persist references in session_state."""
+    _unload_docling_model()
+
+    processor = AutoProcessor.from_pretrained(model_id)
+    model = AutoModelForImageTextToText.from_pretrained(
+        model_id,
+        dtype=torch.bfloat16,
+        device_map="cuda",
+    )
+
+    ss.model_id = model_id
+    ss.processor = processor
+    ss.model = model
+    ss.already_loaded = True
+
 # ------------------ Streamlit UI ------------------ #
 with tabs[1]:
     st.header(body="Here is where you parse all images with metadata")
@@ -999,20 +1033,26 @@ with tabs[1]:
         and (edited_df["parse_now"] == True).any()
     )
 
-    load_model = st.button(
-        "load Docling 2b",
-        type="primary",
-        disabled=ss.already_loaded,
-        help="load the parsing model",
-    )
-    if load_model:
-        ss.model_id = "ibm-granite/granite-docling-v2-2b"
-        ss.processor = AutoProcessor.from_pretrained(ss.model_id)
-        ss.model = AutoModelForImageTextToText.from_pretrained(
-            ss.model_id,
-            dtype=torch.bfloat16,
-            device_map="cuda",
+
+    col_load, col_unload = st.columns([2, 1])
+
+    with col_load:
+        reload_clicked = st.button(
+            "Reload Docling 2b" if ss.already_loaded else "Load Docling 2b",
+            type="primary",
+            key="load_docling_2b_btn",
+            help="Deletes any previously loaded model from memory and reloads it into session_state.",
         )
+
+    with col_unload:
+        if st.button("Unload", disabled=not ss.already_loaded, key="unload_docling_2b_btn"):
+            _unload_docling_model()
+            st.rerun()
+
+    if reload_clicked:
+        with st.spinner("Clearing previous model and loading Docling 2b..."):
+            _load_docling_model("ibm-granite/granite-docling-v2-2b")
+        st.rerun()
 
         '''
 
@@ -1201,6 +1241,7 @@ with tabs[1]:
 
                     # Clean up any extra files docling-core wrote into ./output/images and point links to figure_N.png
                     md_text = temp_md_path.read_text(encoding="utf-8")
+                    
                     generated_refs = []
                     for line in md_text.splitlines():
                         if line.startswith("![") and "(images/" in line:
@@ -1231,41 +1272,52 @@ with tabs[1]:
                             del locals()[var_name]
                     gc.collect()
                     torch.cuda.empty_cache()
-                    st.error(f"CUDA OOM on page {page_num} (`{page_path.name}`): {e}")
+                    st.error(f"CUDA OOM on page {page_num} (`{page_path.name}`): \n\n"
+                             f"{e}")
                 except Exception as e:
-                    st.error(f"Docling error: {e}")
+                    st.error(f"Docling error on page {page_num} (`{page_path.name}`): \n\n"
+                             f"{e}")
 
-                # Save after every page so progress is never lost; keeps portable `images/...` paths
-                full_md_text = "\n".join(md_lines).strip() + "\n"
-                md_path.write_text(full_md_text, encoding="utf-8")
+                else:
+                    # Save after every page so progress is never lost; keeps portable `images/...` paths
+                    full_md_text = "\n".join(md_lines).strip() + "\n"
+                    md_path.write_text(full_md_text, encoding="utf-8")
 
-                # Live preview using base64-inlined images so crops display in Streamlit
-                with preview_box.container():
-                    with st.expander(f"Live preview: {doc_name} (up to page {page_num})", expanded=False):
-                        st.markdown(_md_to_preview_html(full_md_text, images_dir), unsafe_allow_html=True)
+                    durations.append(time.perf_counter() - p_start)
+                    completed_pages += 1
 
-                durations.append(time.perf_counter() - p_start)
-                completed_pages += 1
+                    avg_sec = sum(durations) / len(durations)
+                    eta_sec = avg_sec * max(0, total_pages - completed_pages)
+                    frac = completed_pages / total_pages if total_pages else 1.0
 
-                avg_sec = sum(durations) / len(durations)
-                eta_sec = avg_sec * max(0, total_pages - completed_pages)
-                frac = completed_pages / total_pages if total_pages else 1.0
+                    status_box.markdown(
+                        f"**Doc {doc_idx}/{len(folder_jobs)}:** `{row['input_folder']}`\n\n"
+                        f"**Page {page_num}/{len(page_files)}**\n\n"
+                        f"**Elapsed:** `{_fmt_eta(time.perf_counter() - t_start)}`\n\n"
+                        f"**ETA:** `{_fmt_eta(eta_sec)}`"
+                    )
 
-                status_box.markdown(
-                    f"**Doc {doc_idx}/{len(folder_jobs)}:** `{row['input_folder']}` | "
-                    f"**Page {page_num}/{len(page_files)}** | "
-                    f"**Elapsed:** `{_fmt_eta(time.perf_counter() - t_start)}` | "
-                    f"**ETA:** `{_fmt_eta(eta_sec)}`"
-                )
-                progress_bar.progress(
-                    frac,
-                    text=f"{completed_pages}/{total_pages} pages ({frac*100:.1f}%)",
-                )
-                log(f"  Saved page {page_num} -> `{md_path}`")
+                    progress_bar.progress(
+                        frac,
+                        text=f"{completed_pages}/{total_pages} pages ({frac*100:.1f}%)",
+                    )
+                    log(f"  Saved page {page_num} -> `{md_path}`")
 
-            # Clean up temporary per-document JPEG re-encodes used by DeepSeek grounding
-            tmp_ocr_dir = out_dir / "_tmp_ocr"
-            if tmp_ocr_dir.exists():
-                shutil.rmtree(tmp_ocr_dir, ignore_errors=True)
+                # clean-up
+                finally:
+                    for obj_name in ("cropped", "canvas", "doc", "deserializer", "output", "inputs", "vlm_image", "image"):
+                        obj = locals().get(obj_name)
+                        if obj is not None and hasattr(obj, "close"):
+                            try:
+                                obj.close()
+                            except Exception:
+                                pass
+                        if obj_name in locals():
+                            locals()[obj_name] = None
+                    gc.collect()
+                    if torch.cuda.is_available() and (page_num % 5 == 0):
+                        torch.cuda.empty_cache()
+
+            os.remove(temp_md_path)
 
         st.success(f"Done. Processed {completed_pages} page(s) across {len(folder_jobs)} folder(s).")
